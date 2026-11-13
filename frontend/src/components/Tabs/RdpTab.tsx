@@ -287,6 +287,8 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
     };
 
     // --- Mouse event handlers ---
+    // (syncModifiers is defined with the keyboard handlers below; mouse
+    // handlers only run after this effect has finished setting up.)
     const translateCoords = (e: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
       return {
@@ -296,6 +298,7 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
     };
 
     const onMouseMove = (e: MouseEvent) => {
+      syncModifiers(e);
       const { x, y } = translateCoords(e);
       sendJson({ type: 'mouseMove', x, y });
     };
@@ -304,6 +307,7 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       e.preventDefault();
       canvas.focus();
       flushPendingLocalClipboard();
+      syncModifiers(e);
       const { x, y } = translateCoords(e);
       // Browser button: 0=left, 1=middle, 2=right → X11: 1, 2, 3
       sendJson({ type: 'mouseDown', button: e.button + 1, x, y });
@@ -348,6 +352,32 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       pressedKeys.clear();
     };
 
+    // Safety net for missed keyups: every key and mouse event carries the
+    // real modifier state. If we think a modifier is held but the event says
+    // it isn't (e.g. GNOME's overview swallowed the Super keyup without the
+    // browser losing focus), release it before forwarding the event.
+    // AltRight is left out: as AltGr it doesn't report altKey.
+    const isModifierDown = (code: string, e: KeyboardEvent | MouseEvent): boolean | null => {
+      if (code.startsWith('Meta') || code.startsWith('OS')) {
+        return e.metaKey || e.getModifierState('Meta') || e.getModifierState('OS');
+      }
+      if (code.startsWith('Control')) return e.ctrlKey;
+      if (code.startsWith('Shift')) return e.shiftKey;
+      if (code === 'AltLeft') return e.altKey;
+      return null; // not a modifier we can check
+    };
+
+    const syncModifiers = (e: KeyboardEvent | MouseEvent) => {
+      if (copyFocusShift) return;
+      for (const [code, keySym] of pressedKeys) {
+        if (e instanceof KeyboardEvent && e.code === code) continue; // this event is about that key
+        if (isModifierDown(code, e) === false) {
+          sendJson({ type: 'keyUp', keySym });
+          pressedKeys.delete(code);
+        }
+      }
+    };
+
     // --- Paste: browser clipboard → remote ---
     let pasteFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let pasteModifier = 0xffe3; // Control_L (Super_L for Cmd+V)
@@ -380,6 +410,7 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
 
     const onKeyDown = (e: KeyboardEvent) => {
       flushPendingLocalClipboard();
+      syncModifiers(e);
 
       // Ctrl+V / Cmd+V: don't forward the keystroke yet. Let the browser
       // fire its native 'paste' event (handled in onPaste), which carries

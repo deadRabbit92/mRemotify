@@ -39,6 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdotool \
     xclip \
     xsel \
+    tini \
     x11-utils \
     x11-xserver-utils \
     freerdp3-x11 \
@@ -55,4 +56,5 @@ ENV RDPD_LOG_LEVEL=info
 
 EXPOSE 7777
 
-ENTRYPOINT ["/usr/local/bin/rdpd"]
+# tini as PID 1 reaps orphaned helper processes (e.g. forked xsel daemons)
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/rdpd"]

@@ -1,6 +1,7 @@
 use std::process::Stdio;
 use tokio::process::{Child, Command};
-use tracing::{info, warn};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tracing::{debug, info, warn};
 
 /// Spawn an xfreerdp3 process targeting the given X display.
 ///
@@ -75,10 +76,31 @@ pub async fn spawn_xfreerdp(
         "spawning xfreerdp3"
     );
 
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     info!(pid = child.id().unwrap_or(0), "xfreerdp3 process started");
 
+    // Drain xfreerdp's output. Unread pipes fill up (~64 KB) and xfreerdp
+    // then blocks on its next log write, freezing the session.
+    if let Some(out) = child.stdout.take() {
+        tokio::spawn(forward_output(out));
+    }
+    if let Some(err) = child.stderr.take() {
+        tokio::spawn(forward_output(err));
+    }
+
     Ok(child)
+}
+
+/// Forward xfreerdp log lines to our log: errors as warnings, the rest at debug.
+async fn forward_output<R: AsyncRead + Unpin>(stream: R) {
+    let mut lines = BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.contains("[ERROR]") || line.contains("[FATAL]") {
+            warn!(target: "xfreerdp3", "{}", line);
+        } else {
+            debug!(target: "xfreerdp3", "{}", line);
+        }
+    }
 }
 
 /// Kill an xfreerdp3 child process gracefully, falling back to SIGKILL.
