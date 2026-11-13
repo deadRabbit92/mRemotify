@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::sync::Mutex;
 use tracing::{debug, trace, warn};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{self, ConnectionExt};
@@ -10,6 +12,10 @@ pub struct InputInjector {
     root: u32,
     #[allow(dead_code)]
     screen_num: usize,
+    /// Keycodes currently held down via XTEST, so they can be released if the
+    /// client goes away mid-keypress (otherwise e.g. Super stays stuck in the
+    /// Windows session and "l" becomes Win+L).
+    pressed: Mutex<HashSet<u8>>,
 }
 
 impl InputInjector {
@@ -38,6 +44,7 @@ impl InputInjector {
                         conn,
                         root,
                         screen_num,
+                        pressed: Mutex::new(HashSet::new()),
                     });
                 }
                 Err(e) => {
@@ -153,6 +160,7 @@ impl InputInjector {
             0,
         )?;
         self.conn.flush()?;
+        self.pressed.lock().unwrap().insert(keycode);
         trace!(keysym, keycode, "key_down injected");
         Ok(())
     }
@@ -170,8 +178,30 @@ impl InputInjector {
             0,
         )?;
         self.conn.flush()?;
+        self.pressed.lock().unwrap().remove(&keycode);
         trace!(keysym, keycode, "key_up injected");
         Ok(())
+    }
+
+    /// Release every key still held down via XTEST.
+    pub fn release_all_keys(&self) {
+        let keycodes: Vec<u8> = self.pressed.lock().unwrap().drain().collect();
+        if keycodes.is_empty() {
+            return;
+        }
+        for keycode in &keycodes {
+            let _ = self.conn.xtest_fake_input(
+                xproto::KEY_RELEASE_EVENT,
+                *keycode,
+                x11rb::CURRENT_TIME,
+                self.root,
+                0,
+                0,
+                0,
+            );
+        }
+        let _ = self.conn.flush();
+        debug!(?keycodes, "released keys still held at session end");
     }
 
     /// Map a KeySym to a keycode on the current display.
@@ -199,50 +229,5 @@ impl InputInjector {
         // If keysym not found in the current mapping, try to use xdotool as fallback
         warn!(keysym, "keysym not found in keyboard mapping");
         Err(format!("keysym 0x{:x} not found in keyboard mapping", keysym).into())
-    }
-
-    // TODO: clipboard monitoring — watch X11 CLIPBOARD selection changes via
-    // XFixes SelectionNotify and forward to the browser as clipboardRead messages
-
-    /// Set the X11 clipboard content (CLIPBOARD selection).
-    /// Uses xsel which keeps the selection data in a background daemon,
-    /// ensuring the clipboard content remains available for xfreerdp to read
-    /// even after this function returns.
-    ///
-    /// After setting the clipboard, sleeps briefly to give xfreerdp time to
-    /// detect the X11 SelectionNotify and sync the content to the RDP session
-    /// before any subsequent Ctrl+V keystroke is injected.
-    pub async fn set_clipboard(&self, display_num: u32, text: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let display = format!(":{}", display_num);
-        let text = text.to_string();
-
-        // xsel --clipboard --input keeps a background daemon that owns the
-        // CLIPBOARD selection persistently, unlike xclip which exits and
-        // loses ownership. This ensures xfreerdp can read the new content
-        // when it detects the selection change.
-        let mut child = tokio::process::Command::new("xsel")
-            .args(["--clipboard", "--input"])
-            .env("DISPLAY", &display)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-
-        if let Some(ref mut stdin) = child.stdin {
-            use tokio::io::AsyncWriteExt;
-            stdin.write_all(text.as_bytes()).await?;
-        }
-        // Drop stdin so xsel sees EOF and processes the input
-        drop(child.stdin.take());
-        child.wait().await?;
-
-        debug!(len = text.len(), "clipboard set via xsel");
-
-        // Wait for xfreerdp to detect the X11 SelectionNotify and sync the
-        // clipboard content to the RDP server. Without this delay, a Ctrl+V
-        // keystroke arriving immediately after would paste stale content.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-        Ok(())
     }
 }

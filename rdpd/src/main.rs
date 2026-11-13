@@ -1,4 +1,5 @@
 mod capture;
+mod clipboard;
 mod input;
 mod protocol;
 mod session;

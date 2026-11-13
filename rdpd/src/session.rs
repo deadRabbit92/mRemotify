@@ -1,4 +1,5 @@
 use crate::capture::FrameCapture;
+use crate::clipboard::ClipboardBridge;
 use crate::input::InputInjector;
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::xfreerdp;
@@ -261,53 +262,32 @@ impl Session {
             }
         });
 
-        // 5. Spawn clipboard monitor (only if clipboard is enabled)
-        let clipboard_handle = if clipboard {
-            let clip_sink = sink.clone();
-            let clip_shutdown = frame_shutdown.clone();
-            let clip_display = display_num;
-
-            Some(tokio::spawn(async move {
-                let display_str = format!(":{}", clip_display);
-                let mut prev_hash: u64 = 0;
-
-                loop {
-                    if clip_shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-                    // Read the X clipboard via xsel
-                    let output = match tokio::process::Command::new("xsel")
-                        .env("DISPLAY", &display_str)
-                        .args(["--clipboard", "--output"])
-                        .output()
-                        .await
-                    {
-                        Ok(o) if o.status.success() => o.stdout,
-                        _ => continue,
-                    };
-
-                    // Hash to detect changes (avoid sending identical content)
-                    let hash = xxhash_rust::xxh3::xxh3_64(&output);
-                    if hash == prev_hash || output.is_empty() {
-                        continue;
-                    }
-                    prev_hash = hash;
-
-                    if let Ok(text) = String::from_utf8(output) {
-                        debug!(len = text.len(), display = clip_display, "remote clipboard changed");
-                        let mut s = clip_sink.lock().await;
-                        let _ = s.send(Message::text(
-                            ServerMessage::ClipboardRead { text }.to_json()
-                        )).await;
-                    }
+        // 5. Clipboard bridge + monitor (only if clipboard is enabled)
+        let clipboard_bridge = if clipboard {
+            match ClipboardBridge::connect(display_num) {
+                Ok(b) => Some(Arc::new(b)),
+                Err(e) => {
+                    warn!(err = %e, "clipboard bridge unavailable, clipboard sync disabled");
+                    None
                 }
-            }))
+            }
         } else {
             None
         };
+
+        let clipboard_handle = clipboard_bridge.clone().map(|bridge| {
+            let clip_sink = sink.clone();
+            let clip_shutdown = frame_shutdown.clone();
+            tokio::spawn(bridge.run_monitor(clip_shutdown, move |text| {
+                let clip_sink = clip_sink.clone();
+                async move {
+                    let mut s = clip_sink.lock().await;
+                    let _ = s.send(Message::text(
+                        ServerMessage::ClipboardRead { text }.to_json()
+                    )).await;
+                }
+            }))
+        });
 
         // 6. Process incoming WebSocket messages (input events)
         let input_ref = input.clone();
@@ -320,7 +300,7 @@ impl Session {
                 Ok(Message::Text(text)) => {
                     match serde_json::from_str::<ClientMessage>(&text) {
                         Ok(client_msg) => {
-                            if let Err(e) = handle_input(&input_ref, ws_display, client_msg, &resize_ref, &paused_ref, clipboard).await {
+                            if let Err(e) = handle_input(&input_ref, ws_display, client_msg, &resize_ref, &paused_ref, clipboard_bridge.as_deref()).await {
                                 warn!(err = %e, "input injection error");
                             }
                         }
@@ -363,6 +343,12 @@ impl Session {
             let _ = s.close().await;
         }
 
+        // Release any keys the client left held (e.g. the tab was closed
+        // while a modifier was down) so they don't stay stuck in the Windows
+        // session, then give xfreerdp a moment to forward the key-ups.
+        input.release_all_keys();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
         // Kill child processes
         xfreerdp::kill_xfreerdp(&mut xfreerdp).await;
         let _ = xvfb.kill().await;
@@ -378,7 +364,7 @@ async fn handle_input(
     msg: ClientMessage,
     pending_resize: &AtomicU32,
     paused: &AtomicBool,
-    clipboard_enabled: bool,
+    clipboard: Option<&ClipboardBridge>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match msg {
         ClientMessage::MouseMove { x, y } => input.mouse_move(x, y),
@@ -388,10 +374,9 @@ async fn handle_input(
         ClientMessage::KeyDown { keySym } => input.key_down(keySym),
         ClientMessage::KeyUp { keySym } => input.key_up(keySym),
         ClientMessage::ClipboardWrite { text } => {
-            if clipboard_enabled {
-                input.set_clipboard(display_num, &text).await
-            } else {
-                Ok(())
+            match clipboard {
+                Some(bridge) => bridge.set_text(&text).await,
+                None => Ok(()),
             }
         }
         ClientMessage::Resize { width, height } => {

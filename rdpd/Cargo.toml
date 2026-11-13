@@ -13,7 +13,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-x11rb = { version = "0.14", features = ["allow-unsafe-code", "xtest"] }
+x11rb = { version = "0.14", features = ["allow-unsafe-code", "xtest", "xfixes"] }
 dashmap = "6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 

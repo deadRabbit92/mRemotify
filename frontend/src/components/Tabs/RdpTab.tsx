@@ -92,6 +92,61 @@ function getKeySym(e: KeyboardEvent): number | null {
 // fails due to missing user gesture or insecure context.
 let sharedClipboardText = '';
 
+// Remote clipboard text that couldn't be written to the local clipboard yet
+// (browsers refuse clipboard writes while the page isn't focused, and
+// Firefox also requires a recent user gesture). Retried on the next focus,
+// click or keypress.
+let pendingLocalClipboard: string | null = null;
+
+// True while execCommandCopy briefly moves focus to its textarea, so the
+// resulting canvas blur isn't mistaken for the user leaving the session.
+let copyFocusShift = false;
+
+/** Clipboard write via a hidden textarea; works on plain HTTP during a user gesture. */
+function execCommandCopy(text: string): boolean {
+  copyFocusShift = true;
+  const active = document.activeElement as HTMLElement | null;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  active?.focus();
+  copyFocusShift = false;
+  return ok;
+}
+
+/** Write remote clipboard text to the local clipboard, or queue it for retry. */
+function writeLocalClipboard(text: string) {
+  pendingLocalClipboard = text;
+  const done = () => {
+    if (pendingLocalClipboard === text) pendingLocalClipboard = null;
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(done, () => {
+      // Not focused / no user gesture — stays pending
+    });
+  } else if (document.hasFocus() && execCommandCopy(text)) {
+    done();
+  }
+}
+
+/** Retry a queued clipboard write; call from focus and user-gesture handlers. */
+function flushPendingLocalClipboard() {
+  if (pendingLocalClipboard !== null) {
+    writeLocalClipboard(pendingLocalClipboard);
+  }
+}
+
 function getWsUrl(connectionId: string, token: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const host = window.location.host;
@@ -207,16 +262,10 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
               break;
             case 'clipboardRead':
               // Store in shared variable for cross-session clipboard and
-              // as fallback when navigator.clipboard.writeText fails
+              // as fallback when the local clipboard can't be read on paste
               if (msg.text) {
                 sharedClipboardText = msg.text;
-                if (navigator.clipboard) {
-                  navigator.clipboard.writeText(msg.text).catch(() => {
-                    // Clipboard write may fail without user gesture —
-                    // sharedClipboardText ensures the content is still
-                    // available for paste in any session
-                  });
-                }
+                writeLocalClipboard(msg.text);
               }
               break;
           }
@@ -254,6 +303,7 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
     const onMouseDown = (e: MouseEvent) => {
       e.preventDefault();
       canvas.focus();
+      flushPendingLocalClipboard();
       const { x, y } = translateCoords(e);
       // Browser button: 0=left, 1=middle, 2=right → X11: 1, 2, 3
       sendJson({ type: 'mouseDown', button: e.button + 1, x, y });
@@ -282,37 +332,75 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
     canvas.addEventListener('contextmenu', onContextMenu);
 
     // --- Keyboard event handlers ---
+    // Keys we've sent a keyDown for but no keyUp yet, keyed by physical
+    // e.code → keysym sent. If the browser never sees the keyup (e.g. the
+    // GNOME Super key opens the Activities overview and steals focus, or the
+    // user alt-tabs away mid-chord), the key would stay held on the remote
+    // and turn every following keystroke into a shortcut (Win+L locks).
+    // We release everything still held whenever we lose focus.
+    const pressedKeys = new Map<string, number>();
+
+    const releaseAllKeys = () => {
+      if (copyFocusShift) return;
+      for (const keySym of pressedKeys.values()) {
+        sendJson({ type: 'keyUp', keySym });
+      }
+      pressedKeys.clear();
+    };
+
+    // --- Paste: browser clipboard → remote ---
+    let pasteFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let pasteModifier = 0xffe3; // Control_L (Super_L for Cmd+V)
+
+    // Send the text to rdpd, then Ctrl+V. rdpd processes messages in order
+    // and only handles the keystroke once the remote clipboard is updated.
+    const injectPaste = (text: string) => {
+      if (text) {
+        sendJson({ type: 'clipboardWrite', text });
+      }
+      // The user is physically holding the modifier, which we already sent
+      // as pressed. Don't press/release it again, or the remote would see
+      // it released while it's still held.
+      const modifierHeld = [...pressedKeys.values()].includes(pasteModifier);
+      if (!modifierHeld) sendJson({ type: 'keyDown', keySym: pasteModifier });
+      sendJson({ type: 'keyDown', keySym: 0x76 }); // v
+      sendJson({ type: 'keyUp', keySym: 0x76 });
+      if (!modifierHeld) sendJson({ type: 'keyUp', keySym: pasteModifier });
+    };
+
+    const onPaste = (e: ClipboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!pasteFallbackTimer) return; // not triggered by our Ctrl+V
+      clearTimeout(pasteFallbackTimer);
+      pasteFallbackTimer = null;
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      injectPaste(text || sharedClipboardText);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      // Ctrl+V / Cmd+V: read local clipboard → send to remote → delay → forward keystroke
+      flushPendingLocalClipboard();
+
+      // Ctrl+V / Cmd+V: don't forward the keystroke yet. Let the browser
+      // fire its native 'paste' event (handled in onPaste), which carries
+      // the local clipboard without permission prompts and also works on
+      // plain HTTP. If no paste event arrives, fall back to the async
+      // Clipboard API.
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV') {
-        e.preventDefault();
         e.stopPropagation();
-
-        const ctrlKeySym = e.ctrlKey ? 0xffe3 : 0xffeb;
-        const injectPaste = (text: string) => {
-          if (text) {
-            sendJson({ type: 'clipboardWrite', text });
+        if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
+        pasteModifier = e.ctrlKey ? 0xffe3 : 0xffeb;
+        pasteFallbackTimer = setTimeout(() => {
+          pasteFallbackTimer = null;
+          if (!navigator.clipboard?.readText) {
+            injectPaste(sharedClipboardText);
+            return;
           }
-          // Delay Ctrl+V injection to give xfreerdp time to detect the
-          // X11 clipboard change and sync it to the RDP session. Without
-          // this, the keystroke arrives before the Windows-side clipboard
-          // has been updated, causing stale or empty paste.
-          setTimeout(() => {
-            sendJson({ type: 'keyDown', keySym: ctrlKeySym });
-            sendJson({ type: 'keyDown', keySym: 0x76 }); // v
-            sendJson({ type: 'keyUp', keySym: 0x76 });
-            sendJson({ type: 'keyUp', keySym: ctrlKeySym });
-          }, 150);
-        };
-
-        navigator.clipboard.readText().then((text) => {
-          // Use navigator clipboard if available, otherwise fall back to
-          // shared clipboard (enables cross-session copy/paste)
-          injectPaste(text || sharedClipboardText);
-        }).catch(() => {
-          // Clipboard access denied — use shared clipboard as fallback
-          injectPaste(sharedClipboardText);
-        });
+          navigator.clipboard.readText().then(
+            (text) => injectPaste(text || sharedClipboardText),
+            () => injectPaste(sharedClipboardText),
+          );
+        }, 100);
         return;
       }
 
@@ -321,6 +409,7 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       e.stopPropagation();
       const keySym = getKeySym(e);
       if (keySym !== null) {
+        pressedKeys.set(e.code, keySym);
         sendJson({ type: 'keyDown', keySym });
       }
     };
@@ -334,14 +423,26 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       }
       e.preventDefault();
       e.stopPropagation();
-      const keySym = getKeySym(e);
+      // Release the keysym we actually pressed (Shift may have changed
+      // between down and up, e.g. 'L' vs 'l'); fall back to a fresh lookup.
+      const keySym = pressedKeys.get(e.code) ?? getKeySym(e);
+      pressedKeys.delete(e.code);
       if (keySym !== null) {
         sendJson({ type: 'keyUp', keySym });
       }
     };
 
+    const onVisibilityChange = () => {
+      if (document.hidden) releaseAllKeys();
+    };
+
     canvas.addEventListener('keydown', onKeyDown);
     canvas.addEventListener('keyup', onKeyUp);
+    canvas.addEventListener('paste', onPaste);
+    window.addEventListener('focus', flushPendingLocalClipboard);
+    canvas.addEventListener('blur', releaseAllKeys);
+    window.addEventListener('blur', releaseAllKeys);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     // --- Resize observer: update scale + send dynamic resize to rdpd ---
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -372,6 +473,13 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('keydown', onKeyDown);
       canvas.removeEventListener('keyup', onKeyUp);
+      canvas.removeEventListener('paste', onPaste);
+      window.removeEventListener('focus', flushPendingLocalClipboard);
+      if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
+      canvas.removeEventListener('blur', releaseAllKeys);
+      window.removeEventListener('blur', releaseAllKeys);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      releaseAllKeys();
       resizeObserver.disconnect();
       if (resizeTimer) clearTimeout(resizeTimer);
       ws.close();
