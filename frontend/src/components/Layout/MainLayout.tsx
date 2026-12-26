@@ -79,7 +79,6 @@ export const MainLayout: React.FC = () => {
           style={{
             width: DEFAULT_SIDEBAR,
             flexShrink: 0,
-            borderRight: '1px solid var(--mr-border)',
             overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column',
@@ -94,7 +93,7 @@ export const MainLayout: React.FC = () => {
           {/* Vertical splitter */}
           <div
             onMouseDown={onVMouseDown}
-            className="mr-splitter"
+            className="mr-splitter mr-splitter-y"
             style={{
               height: 5,
               cursor: 'row-resize',
@@ -112,9 +111,11 @@ export const MainLayout: React.FC = () => {
         {/* Resize handle */}
         <div
           onMouseDown={onMouseDown}
-          className="mr-splitter"
+          className="mr-splitter mr-splitter-x"
           style={{
             width: 5,
+            // Centre the hairline on the sidebar's edge
+            margin: '0 -2px',
             cursor: 'col-resize',
             flexShrink: 0,
             zIndex: 10,

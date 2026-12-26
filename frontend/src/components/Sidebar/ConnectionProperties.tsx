@@ -128,7 +128,7 @@ export const ConnectionProperties: React.FC = () => {
   }
 
   return (
-    <div style={{ height: '100%', overflow: 'auto', padding: '8px 12px', background: 'var(--mr-properties-bg)' }}>
+    <div className="mr-properties" style={{ height: '100%', overflow: 'auto', padding: '8px 12px', background: 'var(--mr-properties-bg)' }}>
       <div style={{ marginBottom: 8, display: 'flex', alignItems: 'center', gap: 8 }}>
         <Typography.Text strong style={{ fontSize: 13 }}>
           {connection.name}
@@ -139,7 +139,7 @@ export const ConnectionProperties: React.FC = () => {
       </div>
 
       <Form form={form} layout="vertical" size="small" requiredMark={false}>
-        <Row gutter={8}>
+        <Row gutter={8} wrap={false}>
           <Col flex={1}>
             <Form.Item label="Host" name="host" rules={[{ required: true }]}>
               <Input />

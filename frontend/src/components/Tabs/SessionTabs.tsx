@@ -3,6 +3,7 @@ import { Tabs, Typography, Dropdown, theme } from 'antd';
 import type { MenuProps, TabsProps } from 'antd';
 import {
   CodeOutlined,
+  DesktopOutlined,
   WindowsOutlined,
   FolderOutlined,
   CopyOutlined,
@@ -149,6 +150,7 @@ export const SessionTabs: React.FC = () => {
           userSelect: 'none',
         }}
       >
+        <DesktopOutlined style={{ fontSize: 40, marginBottom: 16 }} />
         <Typography.Title level={4} type="secondary" style={{ marginBottom: 8 }}>
           No open sessions
         </Typography.Title>
@@ -162,6 +164,7 @@ export const SessionTabs: React.FC = () => {
   return (
     <Tabs
       type="editable-card"
+      className="mr-session-tabs"
       hideAdd
       destroyOnHidden={false}
       activeKey={activeSessionId ?? undefined}

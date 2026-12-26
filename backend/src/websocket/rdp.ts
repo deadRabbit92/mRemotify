@@ -1,10 +1,11 @@
 import { FastifyInstance, FastifyRequest } from 'fastify';
 import { WebSocket } from 'ws';
-import { resolveCredentials } from '../utils/resolveCredentials';
+import { openBrowserSession } from './browserSession';
 
-interface JwtPayload {
-  id: string;
-  username: string;
+/** Requested desktop size from the query string; rdpd clamps later resizes itself. */
+function parseSize(value: string | undefined, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  return Number.isInteger(n) ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -16,128 +17,87 @@ export async function rdpWebsocket(fastify: FastifyInstance) {
     '/ws/rdp/:connectionId',
     { websocket: true },
     async (socket: WebSocket, request: FastifyRequest) => {
-      // --- Auth ---
-      const query = request.query as { token?: string };
-      let userId: string;
+      const query = request.query as { width?: string; height?: string };
+      const session = openBrowserSession(fastify, socket, request, 'RDP');
+      if (!session) return;
+      const { log, fail } = session;
 
-      try {
-        if (!query.token) throw new Error('No token');
-        const payload = fastify.jwt.verify<JwtPayload>(query.token);
-        userId = payload.id;
-      } catch {
-        socket.close(1008, 'Unauthorized');
-        return;
-      }
+      // Everything below awaits, so the browser-side handlers go on first —
+      // messages or a close arriving in the meantime would otherwise be lost,
+      // and a lost close leaves an orphaned RDP session running.
+      let rdpd: WebSocket | null = null;
+      let queued: string[] | null = [];
 
-      // --- Fetch connection from DB ---
-      const { connectionId } = request.params as { connectionId: string };
-      const conn = await fastify.prisma.connection.findFirst({
-        where: { id: connectionId, userId },
-        include: { profile: true },
+      socket.on('message', (data: Buffer | string) => {
+        const text = typeof data === 'string' ? data : data.toString('utf8');
+        if (queued) queued.push(text);
+        else if (rdpd?.readyState === WebSocket.OPEN) rdpd.send(text);
       });
 
-      if (!conn) {
-        socket.close(1008, 'Connection not found');
-        return;
-      }
-
-      // Fetch all user folders for profile inheritance resolution
-      const allFolders = await fastify.prisma.folder.findMany({
-        where: { userId },
-        include: { sshProfile: true, rdpProfile: true },
+      socket.on('close', () => {
+        rdpd?.resume(); // a paused socket never finishes closing
+        rdpd?.close();
       });
 
-      const rdpdUrl = process.env.RDPD_URL || 'ws://localhost:7777';
-      const creds = resolveCredentials(conn, allFolders);
-
-      fastify.log.info(
-        { host: conn.host, port: conn.port, user: creds.username, rdpdUrl },
-        'RDP: connecting to rdpd'
-      );
+      const loaded = await session.loadConnection();
+      if (!loaded) return;
+      const { conn, creds } = loaded;
+      fastify.log.info({ host: conn.host, port: conn.port, user: creds.username }, 'RDP: connection settings loaded');
 
       // --- Connect to rdpd ---
-      let rdpd: WebSocket;
+      const rdpdUrl = process.env.RDPD_URL || 'ws://localhost:7777';
+      log('info', 'Contacting the RDP service (rdpd)');
       try {
         rdpd = await new Promise<WebSocket>((resolve, reject) => {
-          const ws = new WebSocket(rdpdUrl);
+          const ws = new WebSocket(rdpdUrl, { handshakeTimeout: 10_000 });
           ws.once('open', () => resolve(ws));
           ws.once('error', reject);
         });
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'rdpd connect failed';
+        const msg = err instanceof Error ? err.message : String(err);
         fastify.log.warn({ err }, 'rdpd connect failed');
-        socket.close(1011, msg);
+        fail(`The RDP service (rdpd) is not available: ${msg}`);
+        return;
+      }
+      const upstream = rdpd;
+
+      // --- rdpd → browser: binary (JPEG frames) and text (JSON control) ---
+      upstream.on('message', (data: Buffer, isBinary: boolean) => {
+        session.forward(isBinary ? data : data.toString('utf8'), upstream);
+      });
+
+      upstream.on('close', () => {
+        fastify.log.info('RDP: rdpd connection closed');
+        socket.close();
+      });
+
+      upstream.on('error', (err) => {
+        fastify.log.warn({ err }, 'rdpd WebSocket error');
+        fail(`Lost the RDP service (rdpd): ${err.message}`);
+      });
+
+      // The browser left while we were connecting
+      if (!session.isOpen()) {
+        upstream.close();
         return;
       }
 
-      // --- Send connect message with credentials ---
-      const connectMsg = JSON.stringify({
-        type: 'connect',
-        host: conn.host,
-        port: conn.port,
-        username: creds.username,
-        password: creds.password,
-        domain: creds.domain,
-        width: 1280,
-        height: 720,
-        clipboard: creds.clipboardEnabled,
-      });
-
-      rdpd.send(connectMsg);
-      fastify.log.info('RDP: connect message sent to rdpd');
-
-      // --- Bidirectional proxy ---
-
-      // rdpd → browser: forward both binary (JPEG frames) and text (JSON control)
-      rdpd.on('message', (data: Buffer | string, isBinary: boolean) => {
-        if (socket.readyState !== WebSocket.OPEN) return;
-
-        if (isBinary) {
-          // JPEG frame — forward as binary
-          socket.send(data as Buffer, { binary: true });
-        } else {
-          // JSON control message — forward as text
-          const text = typeof data === 'string' ? data : (data as Buffer).toString('utf8');
-          socket.send(text);
-        }
-      });
-
-      // browser → rdpd: forward all messages (JSON input events)
-      socket.on('message', (data: Buffer | string) => {
-        if (rdpd.readyState !== WebSocket.OPEN) return;
-
-        const text = typeof data === 'string' ? data : data.toString('utf8');
-        rdpd.send(text);
-      });
-
-      // --- Cleanup on either side closing ---
-      rdpd.on('close', () => {
-        fastify.log.info('RDP: rdpd connection closed');
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.close();
-        }
-      });
-
-      rdpd.on('error', (err) => {
-        fastify.log.warn({ err }, 'rdpd WebSocket error');
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.close(1011, err.message);
-        }
-      });
-
-      socket.on('close', () => {
-        fastify.log.info('RDP: browser WebSocket closed');
-        if (rdpd.readyState === WebSocket.OPEN) {
-          rdpd.close();
-        }
-      });
-
-      socket.on('error', (err) => {
-        fastify.log.warn({ err }, 'browser WebSocket error');
-        if (rdpd.readyState === WebSocket.OPEN) {
-          rdpd.close();
-        }
-      });
+      log('ok', 'RDP service is ready');
+      upstream.send(
+        JSON.stringify({
+          type: 'connect',
+          host: conn.host,
+          port: conn.port,
+          username: creds.username,
+          password: creds.password,
+          domain: creds.domain,
+          width: parseSize(query.width, 320, 7680, 1280),
+          height: parseSize(query.height, 200, 4320, 720),
+          clipboard: creds.clipboardEnabled,
+        })
+      );
+      for (const text of queued) upstream.send(text);
+      queued = null;
     }
   );
 }

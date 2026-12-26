@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Table, Breadcrumb, Button, Space, Upload, Input, Modal, message, Tooltip, Typography } from 'antd';
+import { Table, Breadcrumb, Button, Space, Upload, Input, Modal, message, Tooltip } from 'antd';
 import {
   FolderOutlined,
   FileOutlined,
@@ -12,8 +12,11 @@ import {
   HomeOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { useStore } from '../../store';
 import { Session } from '../../types';
+import { humanSize } from './humanSize';
+import { SessionStatus } from './SessionStatus';
+import { Transfer, TransferPopup } from './TransferPopup';
+import { useSessionSocket } from './useSessionSocket';
 
 interface Props {
   session: Session;
@@ -26,23 +29,9 @@ interface FileEntry {
   modTime: number;
 }
 
-function humanSize(bytes: number): string {
-  if (bytes === 0) return '—';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = bytes / Math.pow(1024, i);
-  return `${val < 10 ? val.toFixed(1) : Math.round(val)} ${units[i]}`;
-}
-
 function formatDate(ms: number): string {
   if (!ms) return '—';
   return new Date(ms).toLocaleString();
-}
-
-function getWsUrl(connectionId: string, token: string): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const host = window.location.host;
-  return `${proto}//${host}/ws/sftp/${connectionId}?token=${encodeURIComponent(token)}`;
 }
 
 function joinPath(base: string, name: string): string {
@@ -70,23 +59,35 @@ function pathSegments(path: string): { name: string; path: string }[] {
 }
 
 export const SftpTab: React.FC<Props> = ({ session }) => {
-  const token = useStore((s) => s.token) ?? '';
+  const socket = useSessionSocket(session);
+  const { status, attempt, openSocket } = socket;
   const wsRef = useRef<WebSocket | null>(null);
-  const [connected, setConnected] = useState(false);
   const [currentPath, setCurrentPath] = useState('/');
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
-  const [homePath, setHomePath] = useState('/');
+
+  // Go to the home directory once; a reconnect returns to where the user was
+  const visitedHomeRef = useRef(false);
 
   // Keep a ref to currentPath so WebSocket handlers always see the latest value
   const currentPathRef = useRef(currentPath);
   currentPathRef.current = currentPath;
 
-  // Download state
-  const downloadRef = useRef<{ name: string; size: number; chunks: ArrayBuffer[] } | null>(null);
+  // The running transfer. One at a time: chunks don't say which file they belong to.
+  const [transfer, setTransfer] = useState<Transfer | null>(null);
+  const transferRef = useRef<Transfer | null>(null);
+  const chunksRef = useRef<ArrayBuffer[]>([]);
 
-  // Upload state
-  const uploadingRef = useRef(false);
+  const startTransfer = (kind: Transfer['kind'], name: string, size: number) => {
+    transferRef.current = { kind, name, size, done: 0, startedAt: Date.now() };
+    chunksRef.current = [];
+    setTransfer(transferRef.current);
+  };
+  const endTransfer = useCallback(() => {
+    transferRef.current = null;
+    chunksRef.current = [];
+    setTransfer(null);
+  }, []);
 
   // New folder state
   const [mkdirModalOpen, setMkdirModalOpen] = useState(false);
@@ -122,35 +123,15 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
 
   // WebSocket lifecycle
   useEffect(() => {
-    const url = getWsUrl(session.connection.id, token);
-    const ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
-
-    ws.onmessage = (event) => {
-      // Binary frame → download chunk
-      if (event.data instanceof ArrayBuffer) {
-        if (downloadRef.current) {
-          downloadRef.current.chunks.push(event.data as ArrayBuffer);
-        }
-        return;
-      }
-
-      let msg: any;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
+    const onMessage = (msg: any) => {
       switch (msg.type) {
         case 'ready':
-          setConnected(true);
-          setHomePath(msg.home || '/');
-          currentPathRef.current = msg.home || '/';
-          setCurrentPath(msg.home || '/');
-          setLoading(true);
-          ws.send(JSON.stringify({ type: 'list', path: msg.home || '/' }));
+          if (!visitedHomeRef.current) {
+            visitedHomeRef.current = true;
+            currentPathRef.current = msg.home || '/';
+            setCurrentPath(currentPathRef.current);
+          }
+          listDir(currentPathRef.current);
           break;
 
         case 'entries': {
@@ -166,13 +147,18 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
         }
 
         case 'downloadStart':
-          downloadRef.current = { name: msg.name, size: msg.size, chunks: [] };
+          // More accurate than the listing, which may be old or a symlink
+          if (transferRef.current) transferRef.current.size = msg.size;
+          break;
+
+        case 'uploadProgress':
+          if (transferRef.current) transferRef.current.done = msg.bytes;
           break;
 
         case 'downloadEnd': {
-          const dl = downloadRef.current;
+          const dl = transferRef.current;
           if (dl) {
-            const blob = new Blob(dl.chunks);
+            const blob = new Blob(chunksRef.current);
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
@@ -181,53 +167,59 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
             a.click();
             document.body.removeChild(a);
             URL.revokeObjectURL(url);
-            downloadRef.current = null;
+            endTransfer();
           }
           break;
         }
 
         case 'ok': {
-          if (uploadingRef.current) {
-            uploadingRef.current = false;
+          if (msg.upload) {
+            endTransfer();
             message.success('Upload complete');
           }
-          // Refresh listing using ws directly (no closure dependencies).
-          // Server sends path in 'ok'; fall back to ref if absent.
+          // Refresh the listing. Server sends path in 'ok'; fall back to ref if absent.
           const refreshPath = msg.path || currentPathRef.current;
           currentPathRef.current = refreshPath;
           setCurrentPath(refreshPath);
-          setLoading(true);
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'list', path: refreshPath }));
-          }
+          listDir(refreshPath);
           break;
         }
 
-        case 'error':
+        case 'opError':
           setLoading(false);
-          uploadingRef.current = false;
+          if (msg.transfer) endTransfer();
           message.error(msg.message || 'SFTP error');
           break;
       }
     };
 
-    ws.onerror = () => {
-      message.error('SFTP WebSocket error');
-    };
-
-    ws.onclose = () => {
-      setConnected(false);
-    };
+    const { ws, close } = openSocket('sftp', {
+      onBinary: (data) => {
+        if (!transferRef.current) return;
+        chunksRef.current.push(data);
+        transferRef.current.done += data.byteLength;
+      },
+      onMessage,
+    });
+    wsRef.current = ws;
 
     return () => {
-      ws.close();
+      close();
       wsRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.connection.id, token]);
+  }, [openSocket, attempt, listDir, endTransfer]);
+
+  // Requests in flight die with the connection
+  useEffect(() => {
+    if (status === 'connected') return;
+    if (transferRef.current) message.error('The file transfer was interrupted');
+    endTransfer();
+    setLoading(false);
+  }, [status, endTransfer]);
 
   // --- Handlers ---
   const handleDownload = (entry: FileEntry) => {
+    startTransfer('download', entry.name, entry.size);
     sendJson({ type: 'download', path: joinPath(currentPath, entry.name) });
   };
 
@@ -271,7 +263,7 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
   };
 
   const handleUpload = (file: File) => {
-    uploadingRef.current = true;
+    startTransfer('upload', file.name, file.size);
     const uploadPath = joinPath(currentPath, file.name);
     sendJson({ type: 'upload', path: uploadPath, size: file.size });
 
@@ -288,6 +280,10 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
         sendJson({ type: 'uploadEnd' });
       }
     };
+    reader.onerror = () => {
+      endTransfer();
+      message.error(`Could not read "${file.name}": ${reader.error?.message}`);
+    };
     reader.readAsArrayBuffer(file);
     return false; // Prevent Ant Upload from doing its own upload
   };
@@ -303,8 +299,8 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
           style={{ cursor: record.isDir ? 'pointer' : 'default', display: 'inline-flex', alignItems: 'center', gap: 6 }}
           onClick={() => record.isDir && navigateTo(name === '..' ? parentPath(currentPath) : joinPath(currentPath, name))}
         >
-          {record.isDir ? <FolderOutlined style={{ color: name === '..' ? undefined : '#faad14' }} /> : <FileOutlined />}
-          <span style={{ color: record.isDir ? '#1677ff' : undefined }}>{name}</span>
+          {record.isDir ? <FolderOutlined style={{ color: name === '..' ? undefined : 'var(--mr-accent)' }} /> : <FileOutlined />}
+          <span>{name}</span>
         </span>
       ),
       sorter: (a, b) => {
@@ -339,7 +335,7 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
         <Space size="small">
           {!record.isDir && (
             <Tooltip title="Download">
-              <Button type="text" size="small" icon={<DownloadOutlined />} onClick={() => handleDownload(record)} />
+              <Button type="text" size="small" icon={<DownloadOutlined />} disabled={!!transfer} onClick={() => handleDownload(record)} />
             </Tooltip>
           )}
           <Tooltip title="Rename">
@@ -356,7 +352,9 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
   const segments = pathSegments(currentPath);
 
   return (
-    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: 'var(--mr-bg-surface)' }}>
+    <div style={{ position: 'relative', height: '100%', display: 'flex', flexDirection: 'column', background: 'var(--mr-bg-surface)' }}>
+      <SessionStatus session={session} socket={socket} />
+
       {/* Toolbar */}
       <div
         style={{
@@ -388,8 +386,8 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
           ]}
         />
         <Space size="small">
-          <Upload beforeUpload={handleUpload as any} showUploadList={false} multiple={false}>
-            <Button size="small" icon={<UploadOutlined />}>
+          <Upload beforeUpload={handleUpload as any} showUploadList={false} multiple={false} disabled={!!transfer}>
+            <Button size="small" icon={<UploadOutlined />} disabled={!!transfer}>
               Upload
             </Button>
           </Upload>
@@ -411,11 +409,6 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
 
       {/* File table */}
       <div style={{ flex: 1, overflow: 'auto', padding: '0 12px' }}>
-        {!connected ? (
-          <div style={{ textAlign: 'center', padding: 48 }}>
-            <Typography.Text type="secondary">Connecting to SFTP...</Typography.Text>
-          </div>
-        ) : (
           <Table<FileEntry>
             dataSource={entries}
             columns={columns}
@@ -430,8 +423,9 @@ export const SftpTab: React.FC<Props> = ({ session }) => {
               },
             })}
           />
-        )}
       </div>
+
+      {transfer && <TransferPopup transfer={transfer} />}
 
       {/* New Folder Modal */}
       <Modal

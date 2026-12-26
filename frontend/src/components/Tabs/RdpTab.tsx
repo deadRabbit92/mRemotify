@@ -1,13 +1,12 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Alert, Spin } from 'antd';
+import React, { useEffect, useRef, useCallback } from 'react';
 import { useStore } from '../../store';
 import { Session } from '../../types';
+import { SessionStatus } from './SessionStatus';
+import { useSessionSocket } from './useSessionSocket';
 
 interface Props {
   session: Session;
 }
-
-type Status = 'connecting' | 'connected' | 'disconnected' | 'error';
 
 // ---------------------------------------------------------------------------
 // X11 KeySym lookup table — maps browser event.code / event.key to X11 keysyms
@@ -147,20 +146,22 @@ function flushPendingLocalClipboard() {
   }
 }
 
-function getWsUrl(connectionId: string, token: string): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const host = window.location.host;
-  return `${proto}//${host}/ws/rdp/${connectionId}?token=${encodeURIComponent(token)}`;
+/** Desktop size that fills the container at device resolution; RDP wants even numbers. */
+function remoteSize(container: HTMLElement) {
+  const dpr = window.devicePixelRatio || 1;
+  return {
+    width: Math.round(container.clientWidth * dpr) & ~1,
+    height: Math.round(container.clientHeight * dpr) & ~1,
+  };
 }
 
 export const RdpTab: React.FC<Props> = ({ session }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const token = useStore((s) => s.token) ?? '';
   const activeSessionId = useStore((s) => s.activeSessionId);
-  const [status, setStatus] = useState<Status>('connecting');
-  const [errorMsg, setErrorMsg] = useState<string>('');
+  const socket = useSessionSocket(session);
+  const { attempt, openSocket } = socket;
 
   // Track whether this tab is the active/visible one.
   // When inactive, skip JPEG frame decoding to avoid resource contention
@@ -193,98 +194,59 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    setStatus('connecting');
-    setErrorMsg('');
-
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-
-    const url = getWsUrl(session.connection.id, token);
-    const ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
-
-    // Track the remote resolution for coordinate mapping
-    let remoteWidth = 1280;
-    let remoteHeight = 720;
 
     const updateScale = () => {
       if (canvas.clientWidth > 0 && canvas.clientHeight > 0) {
         scaleRef.current = {
-          x: remoteWidth / canvas.clientWidth,
-          y: remoteHeight / canvas.clientHeight,
+          x: canvas.width / canvas.clientWidth,
+          y: canvas.height / canvas.clientHeight,
         };
       }
     };
 
-    ws.onopen = () => {
-      // The backend handles the connect message to rdpd — we just need
-      // the WebSocket open. No client-side connect message needed.
-    };
+    const showFrame = async (data: ArrayBuffer) => {
+      // Skip JPEG decoding when this tab is inactive to free CPU/memory
+      // for the active RDP session. The capture loop on rdpd is also paused.
+      if (!isActiveRef.current) return;
 
-    ws.onmessage = async (event) => {
-      if (event.data instanceof ArrayBuffer) {
-        // Skip JPEG decoding when this tab is inactive to free CPU/memory
-        // for the active RDP session. The capture loop on rdpd is also paused.
-        if (!isActiveRef.current) return;
-
-        // Binary frame — JPEG image
-        const blob = new Blob([event.data], { type: 'image/jpeg' });
-        try {
-          const bitmap = await createImageBitmap(blob);
-          // Update canvas size if the frame size changed
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-            remoteWidth = bitmap.width;
-            remoteHeight = bitmap.height;
-            updateScale();
-          }
-          ctx.drawImage(bitmap, 0, 0);
-          bitmap.close();
-        } catch (err) {
-          console.warn('Failed to decode JPEG frame:', err);
+      try {
+        const bitmap = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+        // Update canvas size if the frame size changed
+        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          updateScale();
         }
-      } else {
-        // Text frame — JSON control message
-        try {
-          const msg = JSON.parse(event.data);
-          switch (msg.type) {
-            case 'connected':
-              setStatus('connected');
-              break;
-            case 'disconnected':
-              setStatus('disconnected');
-              break;
-            case 'error':
-              setStatus('error');
-              setErrorMsg(msg.message || 'Unknown error');
-              break;
-            case 'clipboardRead':
-              // Store in shared variable for cross-session clipboard and
-              // as fallback when the local clipboard can't be read on paste
-              if (msg.text) {
-                sharedClipboardText = msg.text;
-                writeLocalClipboard(msg.text);
-              }
-              break;
-          }
-        } catch (err) {
-          console.warn('Failed to parse control message:', err);
-        }
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+      } catch (err) {
+        console.warn('Failed to decode JPEG frame:', err);
       }
     };
 
-    ws.onerror = () => {
-      setStatus('error');
-      setErrorMsg('WebSocket connection error');
-    };
-
-    ws.onclose = () => {
-      if (status !== 'error') {
-        setStatus('disconnected');
-      }
-    };
+    const { width, height } = remoteSize(container);
+    const { ws, close } = openSocket(
+      'rdp',
+      {
+        // The user may have switched tabs while the socket was opening
+        onOpen: () => {
+          if (!isActiveRef.current) sendJson({ type: 'pause' });
+        },
+        onBinary: showFrame,
+        onMessage: (msg) => {
+          // Store in shared variable for cross-session clipboard and
+          // as fallback when the local clipboard can't be read on paste
+          if (msg.type === 'clipboardRead' && msg.text) {
+            sharedClipboardText = msg.text;
+            writeLocalClipboard(msg.text);
+          }
+        },
+      },
+      { width: String(width), height: String(height) }
+    );
+    wsRef.current = ws;
 
     // --- Mouse event handlers ---
     // (syncModifiers is defined with the keyboard handlers below; mouse
@@ -483,14 +445,9 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       // Debounce resize messages (300ms) to avoid spamming during drag
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
-        const w = container.clientWidth;
-        const h = container.clientHeight;
-        if (w > 0 && h > 0 && ws.readyState === WebSocket.OPEN) {
-          // Use device pixel ratio for crisp rendering on HiDPI
-          const dpr = window.devicePixelRatio || 1;
-          const rw = Math.round(w * dpr);
-          const rh = Math.round(h * dpr);
-          ws.send(JSON.stringify({ type: 'resize', width: rw, height: rh }));
+        const { width, height } = remoteSize(container);
+        if (width > 0 && height > 0 && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', width, height }));
         }
       }, 300);
     });
@@ -513,10 +470,10 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
       releaseAllKeys();
       resizeObserver.disconnect();
       if (resizeTimer) clearTimeout(resizeTimer);
-      ws.close();
+      close();
       wsRef.current = null;
     };
-  }, [session.connection.id, token, sendJson]);
+  }, [openSocket, attempt, sendJson]);
 
   return (
     <div
@@ -543,38 +500,7 @@ export const RdpTab: React.FC<Props> = ({ session }) => {
         }}
       />
 
-      {/* Status overlays */}
-      {status === 'connecting' && (
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            background: '#000a',
-          }}
-        >
-          <Spin size="large" tip="Connecting to RDP…" />
-        </div>
-      )}
-
-      {status === 'error' && (
-        <div style={{ position: 'absolute', top: 16, left: 16, right: 16 }}>
-          <Alert
-            type="error"
-            showIcon
-            message="RDP Connection Failed"
-            description={errorMsg || 'See browser console for details.'}
-          />
-        </div>
-      )}
-
-      {status === 'disconnected' && (
-        <div style={{ position: 'absolute', top: 16, left: 16, right: 16 }}>
-          <Alert type="warning" showIcon message="RDP session disconnected." />
-        </div>
-      )}
+      <SessionStatus session={session} socket={socket} />
     </div>
   );
 };

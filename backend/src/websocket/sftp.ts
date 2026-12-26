@@ -1,83 +1,33 @@
 import { FastifyInstance, FastifyRequest } from 'fastify';
 import { WebSocket } from 'ws';
-import { Client as SshClient, ConnectConfig, SFTPWrapper } from 'ssh2';
-import { resolveCredentials } from '../utils/resolveCredentials';
-
-interface JwtPayload {
-  id: string;
-  username: string;
-}
-
-function sendJson(socket: WebSocket, msg: object) {
-  if (socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(msg));
-  }
-}
+import { Client as SshClient, SFTPWrapper } from 'ssh2';
+import { connectSsh, openBrowserSession } from './browserSession';
 
 export async function sftpWebsocket(fastify: FastifyInstance) {
   fastify.get(
     '/ws/sftp/:connectionId',
     { websocket: true },
     async (socket: WebSocket, request: FastifyRequest) => {
-      // --- Auth via ?token= query param ---
-      const query = request.query as { token?: string };
-      let userId: string;
-
-      try {
-        if (!query.token) throw new Error('No token');
-        const payload = fastify.jwt.verify<JwtPayload>(query.token);
-        userId = payload.id;
-      } catch {
-        socket.close(1008, 'Unauthorized');
-        return;
-      }
-
-      // --- Fetch connection ---
-      const { connectionId } = request.params as { connectionId: string };
-      const conn = await fastify.prisma.connection.findFirst({
-        where: { id: connectionId, userId },
-        include: { profile: true },
-      });
-
-      if (!conn) {
-        socket.close(1008, 'Connection not found');
-        return;
-      }
-
-      // Fetch all user folders for profile inheritance resolution
-      const allFolders = await fastify.prisma.folder.findMany({
-        where: { userId },
-        include: { sshProfile: true, rdpProfile: true },
-      });
-
-      // --- Build SSH config ---
-      const creds = resolveCredentials(conn, allFolders);
-      const sshConfig: ConnectConfig = {
-        host: conn.host,
-        port: conn.port,
-        username: creds.username,
-        readyTimeout: 10_000,
-      };
-
-      if (creds.privateKey) {
-        sshConfig.privateKey = creds.privateKey;
-      } else if (creds.password) {
-        sshConfig.password = creds.password;
-      }
+      const session = openBrowserSession(fastify, socket, request, 'SFTP');
+      if (!session) return;
+      const { send } = session;
+      // A failed file operation; unlike 'error' it doesn't end the session
+      const opError = (message: string) => send({ type: 'opError', message });
+      const transferError = (message: string) => send({ type: 'opError', transfer: true, message });
 
       // --- Open SSH + SFTP session ---
       const ssh = new SshClient();
       let sftp: SFTPWrapper | null = null;
 
       // Upload state
-      let uploadPath: string | null = null;
+      let receivedBytes = 0;
+      let uploadComplete = false; // the browser has sent everything
       let uploadStream: ReturnType<SFTPWrapper['createWriteStream']> | null = null;
 
       ssh.on('ready', () => {
         ssh.sftp((err, sftpSession) => {
           if (err) {
-            sendJson(socket, { type: 'error', message: err.message });
-            socket.close();
+            session.fail(`The host does not offer SFTP: ${err.message}`);
             ssh.end();
             return;
           }
@@ -86,7 +36,8 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
 
           // Resolve home directory and send ready
           sftp.realpath('.', (rpErr, home) => {
-            sendJson(socket, {
+            send({ type: 'connected' });
+            send({
               type: 'ready',
               home: rpErr ? '/' : home,
             });
@@ -102,6 +53,7 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
         if (isBinary) {
           if (uploadStream) {
             const buf = Buffer.isBuffer(message) ? message : Buffer.from(message as string);
+            receivedBytes += buf.length;
             uploadStream.write(buf);
           }
           return;
@@ -112,7 +64,7 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
         try {
           msg = JSON.parse(message.toString());
         } catch {
-          sendJson(socket, { type: 'error', message: 'Invalid JSON' });
+          opError('Invalid JSON');
           return;
         }
 
@@ -121,7 +73,7 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
             const dirPath: string = msg.path || '/';
             sftp.readdir(dirPath, (err, list) => {
               if (err) {
-                sendJson(socket, { type: 'error', message: err.message });
+                opError(err.message);
                 return;
               }
               const entries = list
@@ -137,7 +89,7 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
                   if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
                   return a.name.localeCompare(b.name);
                 });
-              sendJson(socket, { type: 'entries', path: dirPath, entries });
+              send({ type: 'entries', path: dirPath, entries });
             });
             break;
           }
@@ -145,28 +97,26 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
           case 'download': {
             const filePath: string = msg.path;
             if (!filePath) {
-              sendJson(socket, { type: 'error', message: 'Missing path' });
+              transferError('Missing path');
               return;
             }
             sftp.stat(filePath, (err, stats) => {
               if (err) {
-                sendJson(socket, { type: 'error', message: err.message });
+                transferError(err.message);
                 return;
               }
               const name = filePath.split('/').pop() || 'download';
-              sendJson(socket, { type: 'downloadStart', name, size: stats.size });
+              send({ type: 'downloadStart', name, size: stats.size });
 
               const rs = sftp!.createReadStream(filePath);
               rs.on('data', (chunk: Buffer) => {
-                if (socket.readyState === WebSocket.OPEN) {
-                  socket.send(chunk);
-                }
+                session.forward(chunk, rs);
               });
               rs.on('end', () => {
-                sendJson(socket, { type: 'downloadEnd' });
+                send({ type: 'downloadEnd' });
               });
               rs.on('error', (readErr: Error) => {
-                sendJson(socket, { type: 'error', message: readErr.message });
+                transferError(readErr.message);
               });
             });
             break;
@@ -175,43 +125,59 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
           case 'upload': {
             const upPath: string = msg.path;
             if (!upPath) {
-              sendJson(socket, { type: 'error', message: 'Missing path' });
+              transferError('Missing path');
               return;
             }
-            uploadPath = upPath;
-            uploadStream = sftp.createWriteStream(upPath);
-            uploadStream.on('error', (writeErr: Error) => {
-              sendJson(socket, { type: 'error', message: writeErr.message });
+            // @types/ssh2 doesn't know bytesWritten: what the host has confirmed
+            const stream = sftp.createWriteStream(upPath) as ReturnType<SFTPWrapper['createWriteStream']> & {
+              bytesWritten: number;
+            };
+            uploadStream = stream;
+            receivedBytes = 0;
+            uploadComplete = false;
+
+            const progress = setInterval(() => {
+              if (uploadStream === stream) send({ type: 'uploadProgress', bytes: stream.bytesWritten });
+              else clearInterval(progress);
+            }, 200);
+
+            stream.on('error', (writeErr: Error) => {
+              if (uploadStream !== stream) return;
               uploadStream = null;
-              uploadPath = null;
+              transferError(writeErr.message);
+            });
+            // ssh2 may also close without an 'error' when a write fails (e.g.
+            // disk full), so only the byte count tells whether it worked.
+            stream.on('close', () => {
+              if (uploadStream !== stream) return;
+              uploadStream = null;
+              if (uploadComplete && stream.bytesWritten === receivedBytes) {
+                send({ type: 'ok', upload: true, path: upPath.substring(0, upPath.lastIndexOf('/')) || '/' });
+              } else {
+                transferError('Upload failed: the host did not accept the whole file (disk full?)');
+              }
             });
             break;
           }
 
           case 'uploadEnd': {
-            if (uploadStream) {
-              const dirPath = uploadPath ? uploadPath.substring(0, uploadPath.lastIndexOf('/')) || '/' : '/';
-              uploadStream.end(() => {
-                sendJson(socket, { type: 'ok', path: dirPath });
-                uploadStream = null;
-                uploadPath = null;
-              });
-            }
+            uploadComplete = true;
+            uploadStream?.end();
             break;
           }
 
           case 'mkdir': {
             const mkPath: string = msg.path;
             if (!mkPath) {
-              sendJson(socket, { type: 'error', message: 'Missing path' });
+              opError('Missing path');
               return;
             }
             const mkParent = mkPath.substring(0, mkPath.lastIndexOf('/')) || '/';
             sftp.mkdir(mkPath, (err) => {
               if (err) {
-                sendJson(socket, { type: 'error', message: err.message });
+                opError(err.message);
               } else {
-                sendJson(socket, { type: 'ok', path: mkParent });
+                send({ type: 'ok', path: mkParent });
               }
             });
             break;
@@ -220,21 +186,21 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
           case 'delete': {
             const delPath: string = msg.path;
             if (!delPath) {
-              sendJson(socket, { type: 'error', message: 'Missing path' });
+              opError('Missing path');
               return;
             }
             sftp.stat(delPath, (statErr, stats) => {
               if (statErr) {
-                sendJson(socket, { type: 'error', message: statErr.message });
+                opError(statErr.message);
                 return;
               }
               const isDir = (stats.mode! & 0o40000) !== 0;
               const delDir = delPath.substring(0, delPath.lastIndexOf('/')) || '/';
               const cb = (err: Error | null | undefined) => {
                 if (err) {
-                  sendJson(socket, { type: 'error', message: err.message });
+                  opError(err.message);
                 } else {
-                  sendJson(socket, { type: 'ok', path: delDir });
+                  send({ type: 'ok', path: delDir });
                 }
               };
               if (isDir) {
@@ -249,34 +215,24 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
           case 'rename': {
             const { oldPath, newPath } = msg;
             if (!oldPath || !newPath) {
-              sendJson(socket, { type: 'error', message: 'Missing oldPath or newPath' });
+              opError('Missing oldPath or newPath');
               return;
             }
             const renameDir = oldPath.substring(0, oldPath.lastIndexOf('/')) || '/';
             sftp.rename(oldPath, newPath, (err) => {
               if (err) {
-                sendJson(socket, { type: 'error', message: err.message });
+                opError(err.message);
               } else {
-                sendJson(socket, { type: 'ok', path: renameDir });
+                send({ type: 'ok', path: renameDir });
               }
             });
             break;
           }
 
           default:
-            sendJson(socket, { type: 'error', message: `Unknown command: ${msg.type}` });
+            opError(`Unknown command: ${msg.type}`);
         }
       });
-
-      ssh.on('error', (err) => {
-        fastify.log.error({ err }, 'SFTP SSH connection error');
-        sendJson(socket, { type: 'error', message: err.message });
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.close(1011, err.message);
-        }
-      });
-
-      ssh.connect(sshConfig);
 
       socket.on('close', () => {
         if (uploadStream) {
@@ -285,6 +241,8 @@ export async function sftpWebsocket(fastify: FastifyInstance) {
         }
         ssh.end();
       });
+
+      await connectSsh(fastify, session, ssh);
     }
   );
 }

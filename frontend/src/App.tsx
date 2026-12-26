@@ -65,7 +65,17 @@ const App: React.FC = () => {
         algorithm: darkMode ? theme.darkAlgorithm : theme.defaultAlgorithm,
         token: {
           colorPrimary: ACCENT,
-          borderRadius: 5,
+          borderRadius: 6,
+          colorTextDescription: 'var(--mr-text-secondary)',
+          ...(darkMode && {
+            colorBgContainer: '#1a1f2b',
+            colorBgElevated: '#1f2533',
+            colorBorder: '#2f3647',
+            colorBorderSecondary: '#262d3c',
+            colorText: '#e4e6ea',
+            colorTextSecondary: '#8b95a5',
+            colorTextPlaceholder: '#77839a',
+          }),
           fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif",
         },
         components: {

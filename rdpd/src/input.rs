@@ -61,6 +61,21 @@ impl InputInjector {
         .into())
     }
 
+    /// Whether a window is on screen. xfreerdp opens its window once the login
+    /// succeeded, and nothing else on this display shows one.
+    pub fn has_visible_window(&self) -> bool {
+        let Some(tree) = self.conn.query_tree(self.root).ok().and_then(|c| c.reply().ok()) else {
+            return false;
+        };
+        tree.children.iter().any(|&w| {
+            self.conn
+                .get_window_attributes(w)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|a| a.map_state == xproto::MapState::VIEWABLE)
+        })
+    }
+
     /// Move the mouse pointer to (x, y).
     pub fn mouse_move(&self, x: i32, y: i32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.conn.xtest_fake_input(

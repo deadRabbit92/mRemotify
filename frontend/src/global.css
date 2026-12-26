@@ -5,8 +5,9 @@ body { margin: 0; padding: 0; }
 /* ── Theme variables ── */
 :root {
   --mr-accent: #0ea5a0;
-  --mr-accent-hover: #0cc0ba;
   --mr-accent-subtle: rgba(14, 165, 160, 0.12);
+  --mr-log-ok: #0b7a76;
+  --mr-log-error: #c62a2f;
 
   /* Light theme */
   --mr-bg-body: #f4f5f7;
@@ -15,47 +16,37 @@ body { margin: 0; padding: 0; }
   --mr-bg-sidebar-hover: rgba(0,0,0,0.04);
   --mr-bg-topbar: #151c25;
   --mr-bg-input: #f0f1f3;
-  --mr-bg-empty: #fafafa;
   --mr-border: #e2e4e8;
   --mr-border-subtle: #edeef0;
   --mr-text: #1a1d21;
-  --mr-text-secondary: #6b7280;
-  --mr-text-muted: #9ca3af;
+  --mr-text-secondary: #5b6472;
+  --mr-text-muted: #868e9b;
   --mr-text-on-dark: #d1d5db;
   --mr-text-on-dark-strong: #f3f4f6;
-  --mr-splitter: #d5d7db;
-  --mr-splitter-hover: var(--mr-accent);
-  --mr-shadow-card: 0 1px 3px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.04);
   --mr-shadow-dropdown: 0 6px 20px rgba(0,0,0,0.10);
   --mr-tree-selected: var(--mr-accent-subtle);
-  --mr-tab-active-border: var(--mr-accent);
   --mr-properties-bg: var(--mr-bg-surface);
-  --mr-toolbar-bg: var(--mr-bg-surface);
-  --mr-toolbar-border: var(--mr-border);
 }
 
 [data-theme="dark"] {
+  --mr-log-ok: #2dd4cd;
+  --mr-log-error: #ff8589;
   --mr-bg-body: #0f1319;
   --mr-bg-surface: #1a1f2b;
   --mr-bg-sidebar: #111620;
   --mr-bg-sidebar-hover: rgba(255,255,255,0.05);
   --mr-bg-topbar: #0c1017;
   --mr-bg-input: #232a38;
-  --mr-bg-empty: #141822;
   --mr-border: #2a3040;
   --mr-border-subtle: #222838;
   --mr-text: #e4e6ea;
   --mr-text-secondary: #8b95a5;
-  --mr-text-muted: #5a6577;
+  --mr-text-muted: #77839a;
   --mr-text-on-dark: #c0c7d2;
   --mr-text-on-dark-strong: #e8ebf0;
-  --mr-splitter: #2a3040;
-  --mr-shadow-card: 0 1px 4px rgba(0,0,0,0.3);
   --mr-shadow-dropdown: 0 6px 24px rgba(0,0,0,0.4);
   --mr-tree-selected: rgba(14, 165, 160, 0.15);
   --mr-properties-bg: var(--mr-bg-surface);
-  --mr-toolbar-bg: var(--mr-bg-surface);
-  --mr-toolbar-border: var(--mr-border);
 }
 
 body {
@@ -157,8 +148,7 @@ body {
   border-color: rgba(255,255,255,0.15);
   color: var(--mr-text-on-dark-strong);
 }
-[data-theme="dark"] .sidebar-toolbar .ant-input-affix-wrapper,
-[data-theme="dark"] .sidebar-toolbar .ant-input {
+[data-theme="dark"] .sidebar-toolbar .ant-input-affix-wrapper {
   background: rgba(255,255,255,0.06) !important;
   border-color: rgba(255,255,255,0.1) !important;
   color: var(--mr-text-on-dark) !important;
@@ -170,14 +160,142 @@ body {
   color: var(--mr-text-muted);
 }
 
-/* Splitter styling */
+/* Splitter: a hairline inside a wider grab area */
 .mr-splitter {
+  position: relative;
+}
+.mr-splitter::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  background: var(--mr-border);
   transition: background 0.15s ease;
-  background: var(--mr-splitter);
 }
-.mr-splitter:hover {
-  background: var(--mr-splitter-hover);
+.mr-splitter-x::after { width: 1px; }
+.mr-splitter-y::after { height: 1px; }
+.mr-splitter:hover::after { background: var(--mr-accent); }
+.mr-splitter-x:hover::after { width: 3px; }
+.mr-splitter-y:hover::after { height: 3px; }
+
+/* Tree row menu: only on the row being pointed at (always on touch screens) */
+@media (hover: hover) {
+  .sidebar-tree .mr-row-menu { opacity: 0; }
+  .sidebar-tree .ant-tree-treenode:hover .mr-row-menu { opacity: 0.7; }
 }
+
+/* Session tabs: flat, with an accent line on the active one */
+.mr-session-tabs > .ant-tabs-nav { background: var(--mr-bg-sidebar); }
+.mr-session-tabs > .ant-tabs-nav .ant-tabs-tab {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  padding: 9px 14px !important;
+  color: var(--mr-text-secondary);
+}
+.mr-session-tabs > .ant-tabs-nav .ant-tabs-tab:hover { background: var(--mr-bg-sidebar-hover) !important; }
+.mr-session-tabs > .ant-tabs-nav .ant-tabs-tab-active {
+  background: var(--mr-accent-subtle) !important;
+  background-image: linear-gradient(var(--mr-accent), var(--mr-accent)) !important;
+  background-size: 100% 2px !important;
+  background-repeat: no-repeat !important;
+  background-position: bottom !important;
+}
+.mr-session-tabs > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-btn { color: var(--mr-text) !important; }
+
+/* Compact property form */
+.mr-properties .ant-form-item { margin-bottom: 10px; }
+.mr-properties .ant-form-item-label { padding-bottom: 2px !important; }
+.mr-properties .ant-form-item-label > label { font-size: 12px; color: var(--mr-text-secondary); }
+
+/* Running file transfer, in the corner of the file browser */
+.mr-transfer {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 4; /* above the table, below the connection status */
+  width: 320px;
+  max-width: calc(100% - 32px);
+  padding: 12px 16px;
+  border: 1px solid var(--mr-border);
+  border-radius: 8px;
+  background: var(--mr-bg-surface);
+  box-shadow: var(--mr-shadow-dropdown);
+  font-size: 13px;
+}
+.mr-transfer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Session status: card in the middle, log at the bottom */
+.mr-session-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5; /* above sticky table parts and xterm layers */
+  display: flex;
+  flex-direction: column;
+  background: var(--mr-bg-body);
+}
+.mr-session-card {
+  margin: auto;
+  padding: 24px;
+  max-width: 480px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.mr-session-card .ant-typography { margin: 0; }
+.mr-session-card .ant-space { margin-top: 8px; }
+.mr-session-icon-error { font-size: 40px; color: #e5484d; }
+.mr-session-icon-ended { font-size: 40px; color: var(--mr-text-muted); }
+
+/* The same as a bar under the terminal, whose last output stays readable */
+.mr-session-bar {
+  flex-shrink: 0;
+  border-top: 1px solid var(--mr-border);
+  background: var(--mr-bg-body);
+}
+.mr-session-bar .mr-session-card {
+  max-width: none;
+  padding: 8px 12px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  text-align: left;
+}
+.mr-session-bar .mr-session-card .ant-space { margin: 0 0 0 auto; }
+.mr-session-bar .mr-session-card .anticon { font-size: 20px; }
+.mr-session-bar .mr-session-card .ant-btn .anticon { font-size: inherit; }
+.mr-session-bar .mr-log ol { height: 110px; }
+
+.mr-log {
+  flex-shrink: 0;
+  border-top: 1px solid var(--mr-border);
+  background: var(--mr-bg-surface);
+  font-size: 12px;
+}
+.mr-log summary {
+  padding: 6px 12px;
+  cursor: pointer;
+  color: var(--mr-text-secondary);
+  user-select: none;
+}
+.mr-log summary span { margin-left: 4px; }
+.mr-log ol {
+  margin: 0;
+  padding: 0 12px 8px;
+  height: 160px;
+  overflow-y: auto;
+  list-style: none;
+  font-family: Menlo, Consolas, 'Courier New', monospace;
+  line-height: 1.6;
+}
+.mr-log li { display: flex; gap: 8px; overflow-wrap: anywhere; }
+.mr-log time { color: var(--mr-text-secondary); flex-shrink: 0; }
+.mr-log-info { color: var(--mr-text-secondary); }
+.mr-log-ok { color: var(--mr-log-ok); }
+.mr-log-error { color: var(--mr-log-error); }
 
 /* Scrollbar styling */
 ::-webkit-scrollbar {
@@ -195,108 +313,11 @@ body {
   background: var(--mr-text-muted);
 }
 
-/* Dark theme Ant Design integration */
-[data-theme="dark"] .ant-card {
-  background: var(--mr-bg-surface);
-  border-color: var(--mr-border);
-}
-[data-theme="dark"] .ant-input,
-[data-theme="dark"] .ant-input-affix-wrapper,
-[data-theme="dark"] .ant-select,
-[data-theme="dark"] .ant-input-number {
-  background: var(--mr-bg-input) !important;
-  border-color: var(--mr-border) !important;
-  color: var(--mr-text) !important;
-}
-[data-theme="dark"] .ant-input::placeholder,
-[data-theme="dark"] .ant-input-number-input::placeholder {
-  color: var(--mr-text-muted) !important;
-}
+/* Browsers paint autofilled inputs with their own (light) background */
 [data-theme="dark"] .ant-input:-webkit-autofill,
 [data-theme="dark"] .ant-input:-webkit-autofill:hover,
 [data-theme="dark"] .ant-input:-webkit-autofill:focus {
   -webkit-box-shadow: 0 0 0 1000px var(--mr-bg-input) inset !important;
   -webkit-text-fill-color: var(--mr-text) !important;
   caret-color: var(--mr-text) !important;
-}
-[data-theme="dark"] .ant-select-dropdown {
-  background: var(--mr-bg-surface);
-}
-[data-theme="dark"] .ant-dropdown-menu {
-  background: var(--mr-bg-surface);
-}
-[data-theme="dark"] .ant-dropdown-menu-item {
-  color: var(--mr-text);
-}
-[data-theme="dark"] .ant-dropdown-menu-item:hover {
-  background: var(--mr-accent-subtle);
-}
-[data-theme="dark"] .ant-form-item-label > label {
-  color: var(--mr-text-secondary) !important;
-}
-[data-theme="dark"] .ant-tabs-tab {
-  color: var(--mr-text-secondary) !important;
-}
-[data-theme="dark"] .ant-tabs-tab-active .ant-tabs-tab-btn {
-  color: var(--mr-accent) !important;
-}
-[data-theme="dark"] .ant-tabs-ink-bar {
-  background: var(--mr-accent) !important;
-}
-[data-theme="dark"] .ant-modal-container {
-  background: var(--mr-bg-surface);
-}
-[data-theme="dark"] .ant-modal-header {
-  background: var(--mr-bg-surface);
-}
-[data-theme="dark"] .ant-typography {
-  color: var(--mr-text);
-}
-[data-theme="dark"] .ant-typography.ant-typography-secondary {
-  color: var(--mr-text-secondary) !important;
-}
-[data-theme="dark"] .ant-btn-default {
-  background: var(--mr-bg-input);
-  border-color: var(--mr-border);
-  color: var(--mr-text);
-}
-[data-theme="dark"] .ant-switch {
-  background: var(--mr-border);
-}
-[data-theme="dark"] .ant-divider {
-  border-color: var(--mr-border);
-}
-[data-theme="dark"] .ant-alert {
-  border-color: var(--mr-border);
-}
-[data-theme="dark"] .ant-tree {
-  color: var(--mr-text);
-}
-[data-theme="dark"] .ant-table {
-  background: var(--mr-bg-surface);
-  color: var(--mr-text);
-}
-[data-theme="dark"] .ant-table-thead > tr > th {
-  background: var(--mr-bg-input) !important;
-  color: var(--mr-text-secondary) !important;
-  border-color: var(--mr-border) !important;
-}
-[data-theme="dark"] .ant-table-tbody > tr > td {
-  border-color: var(--mr-border) !important;
-}
-[data-theme="dark"] .ant-table-tbody > tr:hover > td {
-  background: var(--mr-accent-subtle) !important;
-}
-[data-theme="dark"] .ant-table-cell-row-hover {
-  background: var(--mr-accent-subtle) !important;
-}
-[data-theme="dark"] .ant-breadcrumb-link,
-[data-theme="dark"] .ant-breadcrumb-separator {
-  color: var(--mr-text-secondary);
-}
-[data-theme="dark"] .ant-breadcrumb-link a {
-  color: var(--mr-text) !important;
-}
-[data-theme="dark"] .ant-empty-description {
-  color: var(--mr-text-muted);
 }

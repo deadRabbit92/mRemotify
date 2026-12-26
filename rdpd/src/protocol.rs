@@ -78,8 +78,18 @@ pub enum ServerMessage {
     Error { message: String },
     #[serde(rename = "disconnected")]
     Disconnected,
+    /// Progress of the connection attempt, shown in the browser's debug panel.
+    #[serde(rename = "log")]
+    Log { level: LogLevel, message: String },
     #[serde(rename = "clipboardRead")]
     ClipboardRead { text: String },
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Info,
+    Ok,
 }
 
 impl ServerMessage {

@@ -51,8 +51,8 @@ interface ExtendedDataNode extends DataNode {
   children?: ExtendedDataNode[];
 }
 
-const OsIcon: React.FC<{ osType?: string | null }> = ({ osType }) => {
-  if (osType === 'windows') return <WindowsOutlined />;
+const OsIcon: React.FC<{ connection: Connection }> = ({ connection }) => {
+  if (connection.osType === 'windows' || connection.protocol === 'rdp') return <WindowsOutlined />;
   return <CodeOutlined />;
 };
 
@@ -77,7 +77,7 @@ function buildTree(
       key: `connection-${connection.id}`,
       title: connection.name,
       isLeaf: true,
-      icon: <OsIcon osType={connection.osType} />,
+      icon: <OsIcon connection={connection} />,
       itemData: { type: 'connection' as const, connection },
     }));
 
@@ -468,7 +468,8 @@ export const ConnectionTree: React.FC = () => {
           <Dropdown menu={menuProps} trigger={['click']}>
             <MoreOutlined
               onClick={(e) => e.stopPropagation()}
-              style={{ opacity: 0.45, fontSize: 12 }}
+              className="mr-row-menu"
+              style={{ fontSize: 14, padding: '0 6px' }}
             />
           </Dropdown>
         </span>

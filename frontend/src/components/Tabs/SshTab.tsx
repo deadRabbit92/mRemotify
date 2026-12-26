@@ -4,17 +4,18 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useStore } from '../../store';
 import { Session } from '../../types';
+import { SessionStatus } from './SessionStatus';
+import { useSessionSocket } from './useSessionSocket';
 
 interface Props {
   session: Session;
 }
 
-function getWsUrl(connectionId: string, token: string): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  // In dev, Vite proxies /ws → backend. In prod, nginx proxies /ws → backend.
-  const host = window.location.host;
-  return `${proto}//${host}/ws/ssh/${connectionId}?token=${encodeURIComponent(token)}`;
-}
+/** Leave whatever mode a program running when the link broke had switched on
+ *  (full screen, mouse reporting, bracketed paste) before the new shell starts. */
+const RESET_MODES =
+  '\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[!p' +
+  '\r\n\x1b[33m── Reconnected, this is a new shell ──\x1b[0m\r\n';
 
 export const SshTab: React.FC<Props> = ({ session }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -22,10 +23,19 @@ export const SshTab: React.FC<Props> = ({ session }) => {
   const resyncSizeRef = useRef<(() => void) | null>(null);
   // Transient "cols × rows" badge, shown briefly whenever the terminal resizes
   const [sizeBadge, setSizeBadge] = useState<{ cols: number; rows: number } | null>(null);
-  const token = useStore((s) => s.token) ?? '';
+  const wsRef = useRef<WebSocket | null>(null);
+  const socket = useSessionSocket(session);
+  const { attempt, openSocket } = socket;
+  // Once there was a shell, its output stays readable while disconnected
+  const [hadShell, setHadShell] = useState(false);
+  const hadShellRef = useRef(false);
+  // Off until the session is established: the initial fit isn't worth reporting
+  const badgeEnabledRef = useRef(false);
   const profiles = useStore((s) => s.profiles);
   const folders = useStore((s) => s.folders);
   const isActive = useStore((s) => s.activeSessionId === session.id);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   // Reordering tabs moves this pane's DOM node, which blurs the terminal inside
   // it — track our position so we can restore focus afterwards.
   const tabIndex = useStore((s) => s.sessions.findIndex((x) => x.id === session.id));
@@ -126,7 +136,8 @@ export const SshTab: React.FC<Props> = ({ session }) => {
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
       navigator.clipboard.readText().then((text) => {
-        if (text && ws.readyState === WebSocket.OPEN) {
+        const ws = wsRef.current;
+        if (text && ws?.readyState === WebSocket.OPEN) {
           const payload = bracketedPasteEnabled
             ? `\x1b[200~${text}\x1b[201~`
             : text;
@@ -163,46 +174,6 @@ export const SshTab: React.FC<Props> = ({ session }) => {
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
 
-    // --- WebSocket ---
-    const ws = new WebSocket(getWsUrl(session.connection.id, token));
-    ws.binaryType = 'arraybuffer';
-
-    ws.addEventListener('open', () => {
-      // Send initial size so the backend opens the PTY with correct dimensions
-      ws.send(
-        JSON.stringify({ type: 'resize', cols: terminal.cols, rows: terminal.rows })
-      );
-    });
-
-    // On first data from the server, re-fit and send corrected dimensions.
-    // By this point the container is guaranteed to be laid out.
-    let firstData = true;
-    ws.addEventListener('message', (event) => {
-      if (event.data instanceof ArrayBuffer) {
-        terminal.write(new Uint8Array(event.data));
-      } else {
-        terminal.write(event.data as string);
-      }
-
-      if (firstData) {
-        firstData = false;
-        requestAnimationFrame(() => {
-          resyncSize();
-          // From here on the session is established, so a resize is worth
-          // reporting — don't flash the badge for the initial fit.
-          badgeEnabled = true;
-        });
-      }
-    });
-
-    ws.addEventListener('close', (e) => {
-      terminal.writeln(`\r\n\x1b[33mConnection closed (${e.code}).\x1b[0m`);
-    });
-
-    ws.addEventListener('error', () => {
-      terminal.writeln('\r\n\x1b[31mWebSocket error.\x1b[0m');
-    });
-
     // Terminal input → WS (binary frame)
     // Buffer rapid keystrokes and flush once per animation frame to avoid
     // sending many tiny WebSocket frames, which causes visible stutter.
@@ -211,7 +182,8 @@ export const SshTab: React.FC<Props> = ({ session }) => {
     let flushScheduled = false;
     const flushInput = () => {
       flushScheduled = false;
-      if (inputBuffer && ws.readyState === WebSocket.OPEN) {
+      const ws = wsRef.current;
+      if (inputBuffer && ws?.readyState === WebSocket.OPEN) {
         ws.send(encoder.encode(inputBuffer));
       }
       inputBuffer = '';
@@ -226,7 +198,8 @@ export const SshTab: React.FC<Props> = ({ session }) => {
 
     // Push the terminal's current size to the remote PTY.
     const sendSize = () => {
-      if (ws.readyState === WebSocket.OPEN) {
+      const ws = wsRef.current;
+      if (ws?.readyState === WebSocket.OPEN) {
         ws.send(
           JSON.stringify({ type: 'resize', cols: terminal.cols, rows: terminal.rows })
         );
@@ -247,13 +220,10 @@ export const SshTab: React.FC<Props> = ({ session }) => {
 
     // Resize → WS (JSON text frame)
     let badgeTimer: ReturnType<typeof setTimeout> | null = null;
-    let badgeEnabled = false;
     terminal.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', cols, rows }));
-      }
+      sendSize();
       // Show the new geometry briefly, the way a desktop terminal does
-      if (!badgeEnabled) return;
+      if (!badgeEnabledRef.current) return;
       setSizeBadge({ cols, rows });
       if (badgeTimer) clearTimeout(badgeTimer);
       badgeTimer = setTimeout(() => setSizeBadge(null), 1500);
@@ -280,11 +250,42 @@ export const SshTab: React.FC<Props> = ({ session }) => {
       if (badgeTimer) clearTimeout(badgeTimer);
       resyncSizeRef.current = null;
       terminalRef.current = null;
-      ws.close();
       terminal.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- profiles/folders only needed at mount for scrollback resolution
-  }, [session.connection.id, token]);
+  }, [session.connection.id]);
+
+  // The shell connection. Separate from the terminal, which outlives it so the
+  // scrollback survives a reconnect.
+  useEffect(() => {
+    const terminal = terminalRef.current;
+    if (!terminal) return;
+
+    const { ws, close } = openSocket('ssh', {
+      // Send the size first so the backend opens the PTY with correct dimensions
+      onOpen: () => resyncSizeRef.current?.(),
+      onConnected: () => {
+        if (hadShellRef.current) terminal.write(RESET_MODES);
+        hadShellRef.current = true;
+        setHadShell(true);
+        // By now the container is guaranteed to be laid out: re-fit and send
+        // the corrected size.
+        requestAnimationFrame(() => {
+          resyncSizeRef.current?.();
+          badgeEnabledRef.current = true;
+          if (isActiveRef.current) terminal.focus();
+        });
+      },
+      onBinary: (data) => terminal.write(new Uint8Array(data)),
+    });
+    wsRef.current = ws;
+
+    return () => {
+      badgeEnabledRef.current = false;
+      close();
+      wsRef.current = null;
+    };
+  }, [openSocket, attempt]);
 
   // When this tab becomes active again its pane is re-shown (and a reorder moves
   // it in the DOM). Re-fit — the window may have been resized while it was
@@ -303,38 +304,41 @@ export const SshTab: React.FC<Props> = ({ session }) => {
   }, [isActive, tabIndex]);
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-      {/* xterm owns this element's children — keep React out of it */}
-      <div
-        ref={containerRef}
-        style={{
-          width: '100%',
-          height: '100%',
-          background: '#1a1a2e',
-          overflow: 'hidden',
-        }}
-      />
-      {sizeBadge && (
+    <div style={{ position: 'relative', height: '100%', display: 'flex', flexDirection: 'column' }}>
+      <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+        {/* xterm owns this element's children — keep React out of it */}
         <div
+          ref={containerRef}
           style={{
-            position: 'absolute',
-            right: 14,
-            bottom: 12,
-            padding: '3px 9px',
-            borderRadius: 4,
-            background: 'rgba(0, 0, 0, 0.72)',
-            border: '1px solid rgba(255, 255, 255, 0.15)',
-            color: '#e0e0e0',
-            fontFamily: 'Menlo, Consolas, "Courier New", monospace',
-            fontSize: 12,
-            lineHeight: 1.6,
-            pointerEvents: 'none',
-            userSelect: 'none',
+            width: '100%',
+            height: '100%',
+            background: '#1a1a2e',
+            overflow: 'hidden',
           }}
-        >
-          {sizeBadge.cols} × {sizeBadge.rows}
-        </div>
-      )}
+        />
+        {sizeBadge && (
+          <div
+            style={{
+              position: 'absolute',
+              right: 14,
+              bottom: 12,
+              padding: '3px 9px',
+              borderRadius: 4,
+              background: 'rgba(0, 0, 0, 0.72)',
+              border: '1px solid rgba(255, 255, 255, 0.15)',
+              color: '#e0e0e0',
+              fontFamily: 'Menlo, Consolas, "Courier New", monospace',
+              fontSize: 12,
+              lineHeight: 1.6,
+              pointerEvents: 'none',
+              userSelect: 'none',
+            }}
+          >
+            {sizeBadge.cols} × {sizeBadge.rows}
+          </div>
+        )}
+      </div>
+      <SessionStatus session={session} socket={socket} bar={hadShell} />
     </div>
   );
 };

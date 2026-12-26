@@ -20,7 +20,7 @@ Manage SSH and RDP connections through a web UI with a tree-based layout, tabbed
 | Frontend  | React 18 · TypeScript · Vite · Ant Design 5     |
 | Backend   | Fastify · TypeScript · Prisma · PostgreSQL      |
 | SSH       | ssh2 (Node.js) proxied over WebSocket           |
-| RDP       | rdpd (Rust) — Xvfb + xfreerdp3 + x11rb         |
+| RDP       | rdpd (Rust) — Xvnc + xfreerdp3 + x11rb         |
 | Auth      | JWT · bcryptjs · AES-256 encryption at rest     |
 | Infra     | Docker Compose · pnpm workspaces                |
 
@@ -30,7 +30,9 @@ Manage SSH and RDP connections through a web UI with a tree-based layout, tabbed
 - **Tabbed sessions** — each connection opens in its own tab; drag a tab left or right to reorder
 - **SSH terminal** — xterm.js over WebSocket, resize support
 - **RDP viewer** — canvas-based remote desktop via rdpd (JPEG frame streaming)
-- **SFTP file browser** — browse, upload, download, rename, and delete files over SFTP
+- **Automatic reconnect** — RDP, SSH and SFTP tabs reconnect by themselves after network drops, sleep or a server restart (SSH keeps the scrollback but starts a new shell)
+- **Connection log** — while a connection is being set up or has failed, a section at the bottom of the tab lists every step and where it stopped
+- **SFTP file browser** — browse, upload, download, rename, and delete files over SFTP, with a progress popup for transfers
 - **Connection profiles** — reusable credential templates (SSH or RDP specific), assigned per connection. Profile values act as defaults, connection-level values override.
 - **Profile inheritance** — assign SSH/RDP profiles at the folder level; all connections in that folder and its subfolders inherit the profile automatically. Connections can override with a direct profile assignment.
 - **Import / Export**
@@ -97,7 +99,7 @@ mremotify/
   backend/            Fastify API, WebSocket proxies, Prisma schema
     src/lib/            mremoteng-parser, backup-crypto
     src/routes/         REST API (auth, connections, folders, profiles, import, export)
-  rdpd/               Rust RDP daemon (Xvfb + xfreerdp3, WebSocket on :7777)
+  rdpd/               Rust RDP daemon (Xvnc + xfreerdp3, WebSocket on :7777)
   docker/             Dockerfiles + nginx config
   docker-compose.yml
   .env.example

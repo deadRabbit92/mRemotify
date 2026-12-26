@@ -3,7 +3,7 @@ use image::ExtendedColorType;
 use std::io::Cursor;
 use tracing::{debug, trace};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{self, ConnectionExt, ImageFormat};
+use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
 use x11rb::rust_connection::RustConnection;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -66,6 +66,11 @@ impl FrameCapture {
     /// TODO: implement dirty region tracking — capture only changed tiles and
     /// send them with (x, y, w, h) metadata to reduce bandwidth.
     pub fn capture_frame(&mut self, quality: u8) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+        // Ask for the real size every time, so a resize can never leave us
+        // capturing with stale dimensions.
+        let screen = self.conn.get_geometry(self.root)?.reply()?;
+        (self.width, self.height) = (screen.width, screen.height);
+
         let reply = self
             .conn
             .get_image(
@@ -116,19 +121,8 @@ impl FrameCapture {
         Ok(Some(jpeg_bytes))
     }
 
-    pub fn width(&self) -> u16 {
-        self.width
-    }
-
-    pub fn height(&self) -> u16 {
-        self.height
-    }
-
-    /// Update the capture dimensions (e.g. after xrandr resize).
-    pub fn set_dimensions(&mut self, width: u16, height: u16) {
-        self.width = width;
-        self.height = height;
-        // Reset hash to force next capture to be sent
+    /// Send the next frame even if the screen didn't change.
+    pub fn force_next_frame(&mut self) {
         self.prev_hash = 0;
     }
 }

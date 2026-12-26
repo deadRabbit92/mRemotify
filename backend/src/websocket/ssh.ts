@@ -1,12 +1,7 @@
 import { FastifyInstance, FastifyRequest } from 'fastify';
 import { WebSocket } from 'ws';
-import { Client as SshClient, ConnectConfig } from 'ssh2';
-import { resolveCredentials } from '../utils/resolveCredentials';
-
-interface JwtPayload {
-  id: string;
-  username: string;
-}
+import { Client as SshClient } from 'ssh2';
+import { connectSsh, openBrowserSession } from './browserSession';
 
 interface ResizeMessage {
   type: 'resize';
@@ -19,51 +14,8 @@ export async function sshWebsocket(fastify: FastifyInstance) {
     '/ws/ssh/:connectionId',
     { websocket: true },
     async (socket: WebSocket, request: FastifyRequest) => {
-      // --- Auth via ?token= query param ---
-      const query = request.query as { token?: string };
-      let userId: string;
-
-      try {
-        if (!query.token) throw new Error('No token');
-        const payload = fastify.jwt.verify<JwtPayload>(query.token);
-        userId = payload.id;
-      } catch {
-        socket.close(1008, 'Unauthorized');
-        return;
-      }
-
-      // --- Fetch connection ---
-      const { connectionId } = request.params as { connectionId: string };
-      const conn = await fastify.prisma.connection.findFirst({
-        where: { id: connectionId, userId },
-        include: { profile: true },
-      });
-
-      if (!conn) {
-        socket.close(1008, 'Connection not found');
-        return;
-      }
-
-      // Fetch all user folders for profile inheritance resolution
-      const allFolders = await fastify.prisma.folder.findMany({
-        where: { userId },
-        include: { sshProfile: true, rdpProfile: true },
-      });
-
-      // --- Build SSH config ---
-      const creds = resolveCredentials(conn, allFolders);
-      const sshConfig: ConnectConfig = {
-        host: conn.host,
-        port: conn.port,
-        username: creds.username,
-        readyTimeout: 10_000,
-      };
-
-      if (creds.privateKey) {
-        sshConfig.privateKey = creds.privateKey;
-      } else if (creds.password) {
-        sshConfig.password = creds.password;
-      }
+      const session = openBrowserSession(fastify, socket, request, 'SSH');
+      if (!session) return;
 
       // --- Open SSH session ---
       const ssh = new SshClient();
@@ -124,25 +76,20 @@ export async function sshWebsocket(fastify: FastifyInstance) {
 
         ssh.shell({ term: 'xterm-256color', cols: initialCols, rows: initialRows }, (err, stream) => {
           if (err) {
-            socket.send(JSON.stringify({ type: 'error', message: err.message }));
-            socket.close();
+            session.fail(`The host refused to open a shell: ${err.message}`);
             ssh.end();
             return;
           }
 
           shellStream = stream;
+          session.send({ type: 'connected' });
 
           // SSH stdout/stderr → WebSocket (binary frames)
-          stream.on('data', (data: Buffer) => {
-            if (socket.readyState === WebSocket.OPEN) socket.send(data);
-          });
-
-          stream.stderr.on('data', (data: Buffer) => {
-            if (socket.readyState === WebSocket.OPEN) socket.send(data);
-          });
+          stream.on('data', (data: Buffer) => session.forward(data, stream));
+          stream.stderr.on('data', (data: Buffer) => session.forward(data, stream.stderr));
 
           stream.on('close', () => {
-            socket.close();
+            session.end();
             ssh.end();
           });
 
@@ -166,17 +113,9 @@ export async function sshWebsocket(fastify: FastifyInstance) {
         });
       });
 
-      ssh.on('error', (err) => {
-        fastify.log.error({ err }, 'SSH connection error');
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(`\r\n\x1b[31mSSH error: ${err.message}\x1b[0m\r\n`);
-          socket.close(1011, err.message);
-        }
-      });
-
-      ssh.connect(sshConfig);
-
       socket.on('close', () => ssh.end());
+
+      await connectSsh(fastify, session, ssh);
     }
   );
 }

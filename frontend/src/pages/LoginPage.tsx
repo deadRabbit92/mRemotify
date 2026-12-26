@@ -31,7 +31,7 @@ export const LoginPage: React.FC = () => {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: 'var(--mr-bg-body)',
+        background: 'radial-gradient(circle at 50% 0%, var(--mr-accent-subtle), transparent 60%), var(--mr-bg-body)',
       }}
     >
       <Card style={{ width: 360, boxShadow: 'var(--mr-shadow-dropdown)', background: 'var(--mr-bg-surface)', borderColor: 'var(--mr-border)' }}>
