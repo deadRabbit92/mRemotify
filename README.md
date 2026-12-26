@@ -17,7 +17,7 @@ Manage SSH and RDP connections through a web UI with a tree-based layout, tabbed
 
 | Layer     | Tech                                            |
 |-----------|-------------------------------------------------|
-| Frontend  | React 18 · TypeScript · Vite · Ant Design 5     |
+| Frontend  | React 19 · TypeScript · Vite · Ant Design 6     |
 | Backend   | Fastify · TypeScript · Prisma · PostgreSQL      |
 | SSH       | ssh2 (Node.js) proxied over WebSocket           |
 | RDP       | rdpd (Rust) — Xvnc + xfreerdp3 + x11rb         |
